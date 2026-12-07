@@ -91,6 +91,21 @@ jobs:
           terraform_version: ${{ env.TF_VERSION }}
           terraform_wrapper: false
 
+      - name: Preflight - required secrets and variables
+        env:
+          TFSTATE_RG: ${{ vars.TFSTATE_RG }}
+          TFSTATE_SA: ${{ vars.TFSTATE_SA }}
+          TFSTATE_CONTAINER: ${{ vars.TFSTATE_CONTAINER }}
+        run: |
+          missing=0
+          for v in ARM_CLIENT_ID ARM_TENANT_ID ARM_SUBSCRIPTION_ID TFSTATE_RG TFSTATE_SA TFSTATE_CONTAINER; do
+            if [[ -z "${!v}" ]]; then
+              echo "::error::$v is empty. Run Azure_GitHub_Actions/bootstrap/bootstrap.sh and add its output under Settings -> Secrets and variables -> Actions (AZURE_* as Secrets, TFSTATE_* as Variables)."
+              missing=1
+            fi
+          done
+          exit $missing
+
       - name: Terraform init
         run: |
           terraform init \
