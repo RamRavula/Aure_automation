@@ -1,0 +1,211 @@
+name: Terraform - Azure SQL (East US)
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "Azure_GitHub_Actions/terraform/**"
+      - ".github/workflows/terraform-azure-sql.yml"
+  push:
+    branches: [main]
+    paths:
+      - "Azure_GitHub_Actions/terraform/**"
+      - ".github/workflows/terraform-azure-sql.yml"
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Terraform action"
+        type: choice
+        options: [plan, apply, destroy]
+        default: plan
+      environment:
+        description: "Target environment (tfvars file + GitHub Environment)"
+        type: choice
+        options: [dev]
+        default: dev
+
+permissions:
+  id-token: write       # OIDC token for Azure login
+  contents: read
+  pull-requests: write  # post plan as PR comment
+
+# Never run two Terraform jobs against the same state at once
+concurrency:
+  group: terraform-azure-sql-${{ inputs.environment || 'dev' }}
+  cancel-in-progress: false
+
+env:
+  TF_VERSION: "1.9.8"
+  TF_ENV: ${{ inputs.environment || 'dev' }}
+  TF_ACTION: ${{ inputs.action || 'apply' }}
+  WORKDIR: Azure_GitHub_Actions/terraform
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  # Terraform azurerm provider + backend authenticate with GitHub OIDC
+  ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+  ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+  ARM_USE_OIDC: "true"
+  ARM_USE_AZUREAD: "true"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  validate:
+    name: Validate
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ env.WORKDIR }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Terraform fmt
+        run: terraform fmt -check -recursive -diff
+
+      - name: Terraform init (no backend)
+        run: terraform init -backend=false
+
+      - name: Terraform validate
+        run: terraform validate -no-color
+
+  # ---------------------------------------------------------------------------
+  plan:
+    name: Plan (${{ inputs.action || 'plan' }})
+    needs: validate
+    runs-on: ubuntu-latest
+    outputs:
+      has_changes: ${{ steps.plan.outputs.has_changes }}
+    defaults:
+      run:
+        working-directory: ${{ env.WORKDIR }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Terraform init
+        run: |
+          terraform init \
+            -backend-config="resource_group_name=${{ vars.TFSTATE_RG }}" \
+            -backend-config="storage_account_name=${{ vars.TFSTATE_SA }}" \
+            -backend-config="container_name=${{ vars.TFSTATE_CONTAINER }}" \
+            -backend-config="key=azure-sql-${TF_ENV}.tfstate"
+
+      - name: Terraform plan
+        id: plan
+        run: |
+          DESTROY_FLAG=""
+          if [[ "$TF_ACTION" == "destroy" ]]; then DESTROY_FLAG="-destroy"; fi
+
+          set +e
+          terraform plan $DESTROY_FLAG \
+            -var-file="env/${TF_ENV}.tfvars" \
+            -out=tfplan -detailed-exitcode -no-color
+          EXIT=$?
+          set -e
+
+          # 0 = no changes, 1 = error, 2 = changes present
+          if [[ $EXIT -eq 1 ]]; then exit 1; fi
+          echo "has_changes=$([[ $EXIT -eq 2 ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          terraform show -no-color tfplan > plan.txt
+
+      - name: Plan summary
+        run: |
+          {
+            echo "### Terraform plan - \`${TF_ENV}\`"
+            echo '```'
+            grep -E '^Plan:|^No changes|will be (created|destroyed|updated|replaced)' plan.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Comment plan on PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            let plan = fs.readFileSync('${{ env.WORKDIR }}/plan.txt', 'utf8');
+            const max = 60000;
+            if (plan.length > max) plan = plan.substring(0, max) + '\n... (truncated, see job log)';
+            const marker = '<!-- tf-plan-azure-sql -->';
+            const body = `${marker}\n### Terraform plan \`${process.env.TF_ENV}\` - ${{ steps.plan.outputs.has_changes == 'true' && 'changes detected' || 'no changes' }}\n<details><summary>Show plan</summary>\n\n\`\`\`hcl\n${plan}\n\`\`\`\n</details>`;
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner, repo: context.repo.repo, issue_number: context.issue.number });
+            const existing = comments.find(c => c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner, repo: context.repo.repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner, repo: context.repo.repo, issue_number: context.issue.number, body });
+            }
+
+      # Saved plan guarantees apply does exactly what was reviewed.
+      # NOTE: a plan file can contain sensitive values - short retention only.
+      - name: Upload plan artifact
+        if: github.event_name != 'pull_request' && steps.plan.outputs.has_changes == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-${{ env.TF_ENV }}
+          path: |
+            ${{ env.WORKDIR }}/tfplan
+            ${{ env.WORKDIR }}/.terraform.lock.hcl
+          retention-days: 1
+
+  # ---------------------------------------------------------------------------
+  apply:
+    name: Apply (${{ inputs.action || 'apply' }})
+    needs: plan
+    if: >-
+      needs.plan.outputs.has_changes == 'true' &&
+      github.event_name != 'pull_request' &&
+      (github.event_name == 'push' || inputs.action == 'apply' || inputs.action == 'destroy')
+    runs-on: ubuntu-latest
+    # GitHub Environment -> add "Required reviewers" for a manual approval gate
+    environment: ${{ inputs.environment || 'dev' }}
+    defaults:
+      run:
+        working-directory: ${{ env.WORKDIR }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Download plan artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: tfplan-${{ env.TF_ENV }}
+          path: ${{ env.WORKDIR }}
+
+      - name: Terraform init
+        run: |
+          terraform init \
+            -backend-config="resource_group_name=${{ vars.TFSTATE_RG }}" \
+            -backend-config="storage_account_name=${{ vars.TFSTATE_SA }}" \
+            -backend-config="container_name=${{ vars.TFSTATE_CONTAINER }}" \
+            -backend-config="key=azure-sql-${TF_ENV}.tfstate"
+
+      - name: Terraform apply
+        run: terraform apply -auto-approve -no-color tfplan
+
+      - name: Outputs
+        if: env.TF_ACTION != 'destroy'
+        run: |
+          {
+            echo "### Deployed resources - \`${TF_ENV}\`"
+            echo '```json'
+            terraform output -json sql_servers
+            echo '```'
+            echo "Key Vault: \`$(terraform output -raw key_vault_name)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
